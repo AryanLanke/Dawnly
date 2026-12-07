@@ -53,6 +53,9 @@ object AwakeNotifier {
     /** On the auto-dismiss intents: this is the second try ([DismissRetry]), so there's no third. */
     internal const val EXTRA_RETRY = "com.dawnly.app.extra.RETRY"
 
+    /** How long a full-screen dismiss stays while the alarm is already ringing. */
+    private const val RESCUE_NOTICE_MILLIS = 2 * 60 * 1000L
+
     fun onUserAwake(context: Context, alarmAt: Instant) {
         val check = DismissGuard.check(alarmAt, context.dawnly.nextAlarms.current()?.triggerAt, Instant.now())
         if (check != DismissCheck.Ok) {
@@ -83,18 +86,28 @@ object AwakeNotifier {
     private fun dismissNow(context: Context, alarmAt: Instant) = openDismiss(context, alarmAt, retry = false)
 
     /**
+     * The alarm's time has come and the user is up anyway: turn the ringing alarm off, with no
+     * prompt and no warning. [DismissGuard.checkRinging] makes sure the Clock app still lists this
+     * very alarm, so tomorrow's can never be the one dismissed.
+     */
+    fun onUserAwakeDuringAlarm(context: Context, alarmAt: Instant) {
+        Log.i(TAG, "The user is up while the $alarmAt alarm is due: dismissing it")
+        openDismiss(context, alarmAt, retry = false, rescue = true)
+    }
+
+    /**
      * Opens [DismissAlarmActivity] with nobody tapping: directly with Display over other apps, else
      * through a full-screen notification ([ClockReach]), else by asking.
      */
-    fun openDismiss(context: Context, alarmAt: Instant, retry: Boolean) {
+    fun openDismiss(context: Context, alarmAt: Instant, retry: Boolean, rescue: Boolean = false) {
         when (ClockReach.of(context)) {
             ClockReach.Anytime -> try {
-                context.startActivity(DismissAlarmActivity.intent(context, alarmAt, retry, by = DismissBy.Dawnly))
+                context.startActivity(DismissAlarmActivity.intent(context, alarmAt, retry, by = DismissBy.Dawnly, rescue = rescue))
             } catch (e: RuntimeException) {
                 Log.w(TAG, "Couldn't open the dismiss; asking instead", e)
                 post(context, alarmAt)
             }
-            ClockReach.WhenLocked -> dismissFullScreen(context, alarmAt, retry)
+            ClockReach.WhenLocked -> dismissFullScreen(context, alarmAt, retry, rescue)
             ClockReach.None -> {
                 Log.w(TAG, "Can't reach the Clock app from the background any more; asking instead")
                 post(context, alarmAt)
@@ -107,17 +120,19 @@ object AwakeNotifier {
      * with the phone locked, which is when auto-dismiss matters most (phone in a pocket). While the
      * phone is in use, Android shows it as a pop-up instead, and one tap dismisses.
      */
-    private fun dismissFullScreen(context: Context, alarmAt: Instant, retry: Boolean) {
+    private fun dismissFullScreen(context: Context, alarmAt: Instant, retry: Boolean, rescue: Boolean = false) {
         if (!canNotify(context)) {
             Log.w(TAG, "Notifications are off, so the alarm can't be dismissed without Display over other apps")
             return
         }
         val text = context.getString(R.string.auto_dismiss_tap_text, Notify.time(context, alarmAt))
-        val builder = prompt(context, alarmAt, text, retry, by = DismissBy.Dawnly)
-            .setFullScreenIntent(dismissAlarm(context, alarmAt, retry, by = DismissBy.Dawnly), true)
+        val builder = prompt(context, alarmAt, text, retry, by = DismissBy.Dawnly, rescue = rescue)
+            .setFullScreenIntent(dismissAlarm(context, alarmAt, retry, by = DismissBy.Dawnly, rescue = rescue), true)
             .setAutoCancel(true)
         val untilAlarm = Duration.between(Instant.now(), alarmAt)
-        if (!untilAlarm.isNegative) builder.setTimeoutAfter(untilAlarm.toMillis())
+        // With the alarm already ringing there's nothing to count down to, so it goes on its own
+        // a couple of minutes after the ring started.
+        if (!untilAlarm.isNegative) builder.setTimeoutAfter(untilAlarm.toMillis()) else builder.setTimeoutAfter(RESCUE_NOTICE_MILLIS)
         notify(context, builder, "Dismissing the alarm at $alarmAt through a full-screen notification")
     }
 
@@ -217,6 +232,7 @@ object AwakeNotifier {
         text: String,
         retry: Boolean = false,
         by: DismissBy = DismissBy.User,
+        rescue: Boolean = false,
     ): NotificationCompat.Builder =
         NotificationCompat.Builder(context, currentChannel(context))
             .setSmallIcon(R.drawable.ic_notification)
@@ -225,7 +241,7 @@ object AwakeNotifier {
             // The whole question when expanded; one line cuts it off on most phones.
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(Notify.openApp(context))
-            .addAction(0, context.getString(R.string.action_dismiss_alarm), dismissAlarm(context, alarmAt, retry, by))
+            .addAction(0, context.getString(R.string.action_dismiss_alarm), dismissAlarm(context, alarmAt, retry, by, rescue))
             .addAction(0, context.getString(R.string.action_not_yet), notYet(context))
             .addExtras(Bundle().apply { putLong(EXTRA_ALARM_AT, alarmAt.toEpochMilli()) })
             .setOnlyAlertOnce(true)
@@ -268,10 +284,16 @@ object AwakeNotifier {
     }
 
     /** Straight to an activity, not through a receiver: Android 12+ blocks notification trampolines. */
-    private fun dismissAlarm(context: Context, alarmAt: Instant, retry: Boolean = false, by: DismissBy = DismissBy.User): PendingIntent = PendingIntent.getActivity(
+    private fun dismissAlarm(
+        context: Context,
+        alarmAt: Instant,
+        retry: Boolean = false,
+        by: DismissBy = DismissBy.User,
+        rescue: Boolean = false,
+    ): PendingIntent = PendingIntent.getActivity(
         context,
         0,
-        DismissAlarmActivity.intent(context, alarmAt, retry, by),
+        DismissAlarmActivity.intent(context, alarmAt, retry, by, rescue),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 

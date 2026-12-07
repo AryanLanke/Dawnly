@@ -40,12 +40,18 @@ class DismissAlarmActivity : Activity() {
         val promptAlarmAt = intent.getLongExtra(AwakeNotifier.EXTRA_ALARM_AT, 0L)
             .takeIf { it > 0L }?.let(Instant::ofEpochMilli)
         val isRetry = intent.getBooleanExtra(AwakeNotifier.EXTRA_RETRY, false)
+        val isRescue = intent.getBooleanExtra(EXTRA_RESCUE, false)
         val by = DismissBy.entries.firstOrNull { it.name == intent.getStringExtra(EXTRA_BY) } ?: DismissBy.User
         val next = dawnly.nextAlarms.current()
-        val check = DismissGuard.check(promptAlarmAt, next?.triggerAt, Instant.now())
+        val now = Instant.now()
+        val check = if (isRescue) {
+            DismissGuard.checkRinging(promptAlarmAt, next?.triggerAt, now)
+        } else {
+            DismissGuard.check(promptAlarmAt, next?.triggerAt, now)
+        }
         Log.i(TAG, "Prompt for $promptAlarmAt, next alarm ${next?.triggerAt}: $check")
         when (check) {
-            DismissCheck.Ok -> when (val result = QuietDismiss.dismiss(this, next, backToDawnly = false, isRetry = isRetry, by = by)) {
+            DismissCheck.Ok, DismissCheck.Ringing -> when (val result = QuietDismiss.dismiss(this, next, backToDawnly = false, isRetry = isRetry, by = by)) {
                 // The Clock app dismisses it, then the user goes back to the app they were in.
                 is DismissResult.Requested -> Unit
                 // Dawnly dismissed its own alarm; DismissedNotice says so, with the sound.
@@ -68,11 +74,25 @@ class DismissAlarmActivity : Activity() {
 
         private const val EXTRA_BY = "com.dawnly.app.extra.DISMISS_BY"
 
+        /**
+         * The alarm is ringing right now, so the check is [DismissGuard.checkRinging] instead of
+         * [DismissGuard.check]: without it, a dismissal a few seconds after the alarm's time would
+         * be refused as passed.
+         */
+        private const val EXTRA_RESCUE = "com.dawnly.app.extra.RESCUE"
+
         /** [retry] for the second try after the Clock app left the alarm on ([DismissRetry]). */
-        fun intent(context: Context, alarmAt: Instant, retry: Boolean = false, by: DismissBy = DismissBy.User): Intent =
+        fun intent(
+            context: Context,
+            alarmAt: Instant,
+            retry: Boolean = false,
+            by: DismissBy = DismissBy.User,
+            rescue: Boolean = false,
+        ): Intent =
             Intent(context, DismissAlarmActivity::class.java)
                 .putExtra(AwakeNotifier.EXTRA_ALARM_AT, alarmAt.toEpochMilli())
                 .putExtra(AwakeNotifier.EXTRA_RETRY, retry)
+                .putExtra(EXTRA_RESCUE, rescue)
                 .putExtra(EXTRA_BY, by.name)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }

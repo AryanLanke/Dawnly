@@ -10,6 +10,13 @@ object WatchWindow {
     /** The shortest window: less leaves no time to notice someone is up. */
     val MIN: Duration = Duration.ofMinutes(5)
 
+    /**
+     * How long Dawnly keeps watching after the alarm's time. The alarm is still ringing here, and
+     * a phone in use is the clearest sign there is: this is what turns a missed window into a
+     * dismissed alarm instead of a wake-up call.
+     */
+    val RESCUE: Duration = Duration.ofMinutes(5)
+
     /** Below this (5, 6 or 7 minutes), Settings says the window is short. */
     val RECOMMENDED_MIN: Duration = Duration.ofMinutes(8)
 

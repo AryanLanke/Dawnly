@@ -11,7 +11,10 @@ sealed interface WatchState {
     /** The watch window for the alarm at [alarmAt] opens at [startsAt]. */
     data class Waiting(val alarmAt: Instant, val startsAt: Instant) : WatchState
 
-    /** Inside the window: watching for signs the user is awake until [alarmAt]. */
+    /**
+     * Inside the window: watching for signs the user is awake. It runs until [alarmAt], and for
+     * [WatchWindow.RESCUE] after it, while the alarm may still be ringing.
+     */
     data class Watching(val alarmAt: Instant, val startedAt: Instant) : WatchState {
         /** How much of the window has passed, from 0 to 1. Drives the progress ring. */
         fun progress(now: Instant): Float {
@@ -39,6 +42,15 @@ object WatchPlanner {
      *   is watched once its window opens, which also lets watching resume after a reboot.
      */
     fun decide(alarmAt: Instant?, window: Duration, now: Instant, armedFor: Instant?): WatchState {
+        // Just after the alarm, keep watching whether or not the Clock app still lists it: a phone
+        // in use with the alarm ringing is the clearest sign there is, and the one that turns a
+        // missed window into nothing at all.
+        val stillTheAlarm = alarmAt == null || alarmAt == armedFor
+        if (armedFor != null && stillTheAlarm &&
+            !now.isBefore(armedFor) && now.isBefore(armedFor.plus(WatchWindow.RESCUE))
+        ) {
+            return WatchState.Watching(armedFor, armedFor.minus(window))
+        }
         if (alarmAt == null || !alarmAt.isAfter(now)) return WatchState.Idle
         val startsAt = alarmAt - window
         return when {

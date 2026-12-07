@@ -11,6 +11,8 @@ internal sealed interface WakeEvent {
     data object StepsStopped : WakeEvent
     data class StepsAvailable(val available: Boolean) : WakeEvent
     data class AppResumed(val packageName: String) : WakeEvent
+    /** A tap, swipe or key press, from Usage access. Counted, not queued: one is enough to show a hand. */
+    data class Touch(val at: Long) : WakeEvent
     data class AppsAvailable(val available: Boolean) : WakeEvent
     class Acceleration(val x: Float, val y: Float, val z: Float, val timestampNanos: Long, val at: Long) : WakeEvent
     /** Nothing happened, but time passed (screen time grows) or the settings changed. */

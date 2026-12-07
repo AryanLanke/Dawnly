@@ -42,6 +42,24 @@ class DismissGuardTest {
         assertEquals(DismissCheck.AlarmPassed, check(next = tomorrow, now = alarm.plusSeconds(30)))
     }
 
+    private fun ringing(prompt: Instant? = alarm, next: Instant? = alarm, now: Instant = alarm.plusSeconds(20)) =
+        DismissGuard.checkRinging(prompt, next, now)
+
+    @Test
+    fun `a ringing alarm can be dismissed while it is still the next one`() {
+        assertEquals(DismissCheck.Ringing, ringing(now = alarm))
+        assertEquals(DismissCheck.Ringing, ringing(now = alarm.plusSeconds(20)))
+        // The Clock app may stop listing it the moment it rings; nothing else is next then.
+        assertEquals(DismissCheck.Ringing, ringing(next = null, now = alarm.plusSeconds(20)))
+    }
+
+    @Test
+    fun `the rescue never dismisses tomorrow's alarm`() {
+        assertEquals(DismissCheck.AlarmPassed, ringing(next = tomorrow, now = alarm.plusSeconds(20)))
+        // Nor well after the alarm, when it may have been snoozed or dismissed by hand.
+        assertEquals(DismissCheck.AlarmPassed, ringing(now = alarm.plusSeconds(6 * 60)))
+    }
+
     @Test
     fun `prompt without an alarm is refused`() {
         assertEquals(DismissCheck.AlarmChanged, check(prompt = null))

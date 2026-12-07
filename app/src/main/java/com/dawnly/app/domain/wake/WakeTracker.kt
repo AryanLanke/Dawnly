@@ -33,6 +33,11 @@ class WakeTracker(
     private var appsOpened = resumeFrom.appsOpened
     private var lastApp: String? = null
 
+    private var touches = resumeFrom.touches
+    private var lastTouchAt: Long? = null
+    private var touchTimes: List<Long> = emptyList()
+    private var playingSince: Long? = null
+
     private var closedSteps = resumeFrom.steps
     private var stepBaseline: Float? = null
     private var stepTotal: Float? = null
@@ -63,6 +68,9 @@ class WakeTracker(
     /** Whether there's an accelerometer. */
     var movementAvailable: Boolean = resumeFrom.movementAvailable
 
+    /** Whether touches can be counted (Usage access on Android 9+). */
+    var touchesAvailable: Boolean = resumeFrom.touchesAvailable
+
     /** The phone is in use: unlocked, or the screen came on with no lock screen in the way. */
     fun onUnlocked(now: Long) {
         if (inUseSince != null) return
@@ -81,6 +89,17 @@ class WakeTracker(
     /** The charger was plugged in or unplugged. */
     fun onChargerChanged(now: Long) {
         chargerChanged = true
+        markActive(now)
+    }
+
+    /**
+     * A touch on the screen. Unlike unlocking, it can't be done asleep, so it counts on its own
+     * and as activity for the stretch.
+     */
+    fun onTouch(now: Long) {
+        touches++
+        lastTouchAt = now
+        touchTimes = (touchTimes.filter { it >= now - TOUCH_TIMES_KEPT_MILLIS } + now)
         markActive(now)
     }
 
@@ -143,24 +162,30 @@ class WakeTracker(
     }
 
     /**
-     * Whether music is playing, checked every few seconds. Only music the user started during the
-     * window counts, and starting it is activity: music already playing at the first check is sleep
-     * music, ignored until it has been off for [SLEEP_MUSIC_ENDED_MILLIS] (a pause between songs
+     * Whether media is playing, checked every few seconds. Only media the user started during the
+     * window counts, and starting it is activity: media already playing at the first check is sleep
+     * media, ignored until it has been off for [SLEEP_MEDIA_ENDED_MILLIS] (a pause between songs
      * doesn't end it). The time since the last check counts.
      */
-    fun onMusicCheck(playing: Boolean, now: Long) {
+    fun onMediaCheck(playing: Boolean, now: Long) {
         val last = lastMusicCheck
         lastMusicCheck = now
+        if (playing && !musicPlaying) playingSince = now
+        if (!playing) playingSince = null
         if (last == null) {
             if (sleepMusic == null) sleepMusic = playing
             musicPlaying = playing
+            if (playing) playingSince = now
             return
         }
+        // A video playing while the phone lies untouched is one someone fell asleep to, however
+        // it got started; still being touched, it's someone awake watching it.
+        if (playing && !touching(at = now)) sleepMusic = true
         if (!playing) {
             if (musicPlaying) silentSince = now
             musicPlaying = false
             val since = silentSince
-            if (since != null && now - since >= SLEEP_MUSIC_ENDED_MILLIS) sleepMusic = false
+            if (since != null && now - since >= SLEEP_MEDIA_ENDED_MILLIS) sleepMusic = false
             return
         }
         val started = !musicPlaying
@@ -176,7 +201,10 @@ class WakeTracker(
         return WakeSignals(
             screenOnTime = Duration.ofMillis(closedScreenMillis + openMillis),
             inUseFor = Duration.ofMillis(openMillis),
-            sleepMediaPlaying = musicPlaying && sleepMusic == true,
+            sleepMediaPlaying = musicPlaying && (sleepMusic == true || !touching(at = now)),
+            playingFor = Duration.ofMillis(playingSince?.let { (now - it).coerceAtLeast(0) } ?: 0),
+            touchesWhilePlaying = touchesSince(playingSince ?: now),
+            breathingTouches = awakeTouchCount(playingSince, now),
             appsOpened = appsOpened,
             appsAvailable = appsAvailable,
             steps = closedSteps + currentSteps(),
@@ -185,10 +213,29 @@ class WakeTracker(
             movementAvailable = movementAvailable,
             musicTime = Duration.ofMillis(musicMillis),
             chargerChanged = chargerChanged,
+            touches = touches,
+            touchesAvailable = touchesAvailable,
+            lastTouchAgo = lastTouchAt?.let { Duration.ofMillis((now - it).coerceAtLeast(0)) },
             stretch = Duration.ofMillis(stretchMillis(now)),
             idle = latestActive(now)?.let { Duration.ofMillis((now - it).coerceAtLeast(0)) },
         )
     }
+
+    /**
+     * Taps in the minute before [at]: half a minute is what makes it "watching TV" rather than a
+     * hand resting on the glass.
+     */
+    private fun touchesSince(at: Long): Int = touchTimes.count { it >= at - AWAKE_MEDIA_TOUCH_WINDOW }
+
+    /** Touches spread over [playingFrom], the most there could be if someone tapped now and then. */
+    private fun awakeTouchCount(playingFrom: Long?, now: Long): Int {
+        val from = playingFrom ?: return 0
+        return ((now - from) / AWAKE_MEDIA_TOUCH_WINDOW).toInt()
+    }
+
+    /** A tap within the last look at the screen: a sleeping hand's one-off tap doesn't last. */
+    private fun touching(at: Long): Boolean =
+        lastTouchAt?.let { at - it <= WakeSignals.TOUCH_RECENT.toMillis() } == true
 
     /** While the phone is in use, activity runs right up to [now]. */
     private fun latestActive(now: Long): Long? = if (inUseSince != null) now else lastActive
@@ -227,7 +274,13 @@ class WakeTracker(
         /** A missed check (the process slept) doesn't count as a long stretch of music. */
         private const val MAX_MUSIC_GAP_MILLIS = 15_000L
 
-        /** Sleep music this long off has ended; music after that was started by someone awake. */
-        const val SLEEP_MUSIC_ENDED_MILLIS = 30_000L
+        /** As often as this, taps through playing media would mean someone awake. */
+        private const val AWAKE_MEDIA_TOUCH_WINDOW = 60_000L
+
+        /** Taps are kept as long as the longest of these needs. */
+        private const val TOUCH_TIMES_KEPT_MILLIS = 10 * 60_000L
+
+        /** Sleep media this long off has ended; media after that was started by someone awake. */
+        const val SLEEP_MEDIA_ENDED_MILLIS = 30_000L
     }
 }

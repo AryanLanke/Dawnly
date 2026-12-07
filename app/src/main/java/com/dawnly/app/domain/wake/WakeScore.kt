@@ -20,13 +20,14 @@ import java.time.Duration
  * The activity also has to be still going and have lasted a few minutes ([keptGoing], from
  * [WakeSignals.keptGoing]), so one burst that stopped doesn't count.
  *
- * One sign can be enough on its own: a whole screen goal's worth of phone use in one uninterrupted
- * session, with no sleep media playing ([longPhoneSession]). The screen could not have timed out
- * without being touched, and a person asleep with a video playing is left out because the video
- * keeps the screen on for them. So lying in bed scrolling for five minutes counts, where five
- * minutes spread over several short checks does not. It meets both the total and the kinds asked
- * for, however little learning has come to trust screen time: what it rests on is the screen
- * staying lit, not the weight.
+ * Phone use can be enough on its own, in two ways. A whole screen goal's worth in one
+ * uninterrupted session ([longPhoneSession]) counts at once, because the screen could not have
+ * timed out without being touched. Twice the goal, added up across sessions ([screenAlone]), counts
+ * too: the screen locking between apps is not falling asleep, and someone lying down with a phone
+ * has no other kind of sign to show. Both meet the total and the kinds asked for, however little
+ * learning has come to trust screen time: what they rest on is the screen staying lit, not the
+ * weight. Media playing only argues for sleep while the screen isn't being touched
+ * ([touched]); see the veto below.
  */
 data class WakeScore(
     val screenTime: Float?,
@@ -41,6 +42,23 @@ data class WakeScore(
      * sleep media is playing. That is strong enough on its own: see the class comment.
      */
     val longPhoneSession: Boolean = false,
+    /**
+     * The screen has been on long enough to stand on its own: twice the screen goal, and never
+     * less than [SCREEN_ALONE_MIN]. It doesn't need one unbroken session, so a glance at the
+     * notifications between apps doesn't reset it, and it doesn't need a second kind of sign,
+     * which someone lying down with a phone can't produce.
+     */
+    val screenAlone: Boolean = false,
+    /**
+     * The screen has been tapped, typed on or swiped on during the window, so media playing is
+     * something being watched or read along with, not a video left running over a sleeping face.
+     */
+    val touched: Boolean = false,
+    /**
+     * Media playing while the screen is touched now and then: someone watching, not a hand that
+     * fell asleep on the glass. See [WakeSignals.awakeMedia].
+     */
+    val handsOff: Boolean = false,
     /** How many different kinds of sign have to show, out of those that can count. */
     val needed: Int = 1,
 ) {
@@ -70,11 +88,22 @@ data class WakeScore(
     /** The kinds that have to show: [needed], but never more than can count here. */
     val kindsNeeded: Int get() = needed.coerceIn(1, allKinds.count { it != null }.coerceAtLeast(1))
 
+    /** Like [kindsNeeded], but media being touched on counts as a kind of its own. */
+    private val kindsNeededHere: Int
+        get() = needed.coerceIn(1, allKinds.count { it != null }.coerceAtLeast(1) + if (touched) 1 else 0)
+
+    /** What each way of counting the whole total can be read as, side by side. */
+    val paths: String
+        get() = "long=$longPhoneSession alone=$screenAlone taps=$handsOff " +
+            "kinds=$kindsShown/$kindsNeededHere total=$total"
+
     /** Never true when no sign counts: then Dawnly has nothing to go on. */
     val isAwake: Boolean
         get() = keptGoing &&
             mainKinds.any { it.shown() } &&
-            (longPhoneSession || (total >= 1f - EPSILON && kindsShown >= kindsNeeded))
+            (longPhoneSession || screenAlone ||
+                (handsOff && kindsShown >= kindsNeededHere) ||
+                (total >= 1f - EPSILON && kindsShown >= kindsNeeded))
 
     private fun Float?.shown() = this != null && this >= SHOWN - EPSILON
 
@@ -88,6 +117,9 @@ data class WakeScore(
         /** A sign has shown once it's this far to its goal: a glance at the clock isn't one. */
         const val SHOWN = 0.3f
 
+        /** The least screen time that counts on its own, however low the screen goal is set. */
+        val SCREEN_ALONE_MIN: Duration = Duration.ofMinutes(6)
+
         /** How long music has to play to count fully. */
         private const val MUSIC_GOAL_MILLIS = 60_000L
 
@@ -95,7 +127,9 @@ data class WakeScore(
          * [weights] is how much each sign is trusted, learned from the user's answers
          * (`Learning`); evenly by default. A trusted sign's progress counts for a little more.
          */
-        fun of(signals: WakeSignals, settings: WakeSignalSettings, weights: SignWeights = SignWeights.Even): WakeScore = WakeScore(
+        fun of(signals: WakeSignals, settings: WakeSignalSettings, weights: SignWeights = SignWeights.Even): WakeScore {
+            val handsOff = awakeMedia(signals)
+            return WakeScore(
             screenTime = settings.useScreenTime.then {
                 weights.screen * progress(signals.screenOnTime.toMillis(), settings.screenTimeGoal.toMillis())
             },
@@ -111,12 +145,37 @@ data class WakeScore(
             music = settings.useMusic.then { progress(signals.musicTime.toMillis(), MUSIC_GOAL_MILLIS) },
             charger = settings.useCharger.then { if (signals.chargerChanged) CHARGER_SHARE else 0f },
             keptGoing = signals.keptGoing,
-            longPhoneSession = settings.useScreenTime &&
-                !signals.sleepMediaPlaying &&
+            screenAlone = settings.useScreenTime &&
                 settings.screenTimeGoal > Duration.ZERO &&
-                signals.inUseFor >= settings.screenTimeGoal,
+                signals.screenOnTime >= screenAloneGoal(settings) &&
+                !sleepVeto(signals),
+            // The screen can't time out while it's being touched, so a lit session this long with
+            // taps over it is someone awake: sleep media can't argue with that.
+            longPhoneSession = settings.useScreenTime &&
+                settings.screenTimeGoal > Duration.ZERO &&
+                signals.inUseFor >= settings.screenTimeGoal &&
+                (!sleepVeto(signals) || handsOff),
+            touched = handsOff,
+            handsOff = handsOff,
             needed = settings.signsNeeded,
         )
+        }
+
+        /**
+         * Media playing only argues for sleep while nothing is being touched: a video with taps
+         * over it is someone awake watching it, and that used to switch off the only sign that
+         * works lying down.
+         */
+        private fun sleepVeto(signals: WakeSignals): Boolean =
+            signals.sleepMediaPlaying && !signals.touched
+
+        /** Media playing, and the screen touched now and then through it. */
+        private fun awakeMedia(signals: WakeSignals): Boolean =
+            signals.awakeMedia
+
+        /** Twice the screen goal, so a longer look than the goal itself, and at least the floor. */
+        private fun screenAloneGoal(settings: WakeSignalSettings): Duration =
+            maxOf(settings.screenTimeGoal.multipliedBy(2), SCREEN_ALONE_MIN)
 
         private inline fun Boolean.then(value: () -> Float): Float? = if (this) value() else null
 

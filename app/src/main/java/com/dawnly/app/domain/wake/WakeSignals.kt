@@ -17,10 +17,10 @@ data class WakeSignals(
      */
     val inUseFor: Duration = Duration.ZERO,
     /**
-     * Media that was already playing when watching started (sleep music, or a video someone fell
-     * asleep to) is still playing. It matters because a video can keep a sleeping person's screen
-     * on, which would otherwise look like a long session of use. Media started after the window
-     * opened is the user's own morning, and doesn't hold anything back.
+     * Sleep media, which can keep a sleeping person's screen on and make it look like a long
+     * session of use: either media already playing when watching started, or anything playing
+     * while the phone lies untouched (a video someone fell asleep to). Media started during the
+     * window, while the screen is being touched, is the user's own morning and doesn't count.
      */
     val sleepMediaPlaying: Boolean = false,
     /**
@@ -46,6 +46,29 @@ data class WakeSignals(
      */
     val chargerChanged: Boolean = false,
     /**
+     * Touches on the screen during the window, read from Usage access. A screen can be lit for a
+     * video nobody is watching; a tap takes a hand. It is the closest thing to "someone is using
+     * this phone right now", and the only sign that separates scrolling in bed from a phone left
+     * playing while its owner dozes.
+     */
+    val touches: Int = 0,
+    /** False without Usage access, or below Android 9, where touches can't be read. */
+    val touchesAvailable: Boolean = false,
+    /** Time since the last touch, or null before any. */
+    val lastTouchAgo: Duration? = null,
+    /**
+     * Taps made since the media started playing: half a minute's taps at least, so a hand resting
+     * on the screen doesn't count. With [playingFor], that's [awakeMedia].
+     */
+    val touchesWhilePlaying: Int = 0,
+    /**
+     * Touches spread over [playingFor], the most there could be if someone were tapping now and
+     * then: one tap a minute is enough, a lot at once isn't.
+     */
+    val breathingTouches: Int = 0,
+    /** How long the media has been playing without a break. */
+    val playingFor: Duration = Duration.ZERO,
+    /**
      * How long the current stretch of activity has lasted: from its first sign to its latest. A
      * quiet gap of [QUIET_GAP] or more starts a new stretch. Not kept across a restart.
      */
@@ -59,6 +82,24 @@ data class WakeSignals(
      */
     val keptGoing: Boolean get() = idle != null && idle <= STILL_GOING && stretch >= MIN_STRETCH
 
+    /** A tap this recent means a hand is on the phone now. */
+    val touching: Boolean get() = lastTouchAgo != null && lastTouchAgo <= TOUCH_RECENT
+
+    /**
+     * Enough touches during the window to be sure. A sleeping person may unlock the phone once, or
+     * set it down still lit; they don't tap it five times.
+     */
+    val touched: Boolean get() = touchesAvailable && touches >= TOUCHES_ENOUGH
+
+    /**
+     * Media playing while the screen is touched now and then: a minute's worth of taps through it,
+     * not one tap as a hand falls asleep on the glass.
+     */
+    val awakeMedia: Boolean
+        get() = playingFor >= AWAKE_MEDIA_MIN &&
+            touching &&
+            (touchesWhilePlaying >= AWAKE_MEDIA_TOUCHES || breathingTouches >= AWAKE_MEDIA_TOUCHES)
+
     companion object {
         /** Activity this recent counts as still going. Sensor readings can arrive 10 s late. */
         val STILL_GOING: Duration = Duration.ofMinutes(1)
@@ -68,6 +109,18 @@ data class WakeSignals(
 
         /** A quiet gap this long ends a stretch; the next activity starts a new one. */
         val QUIET_GAP: Duration = Duration.ofMinutes(3)
+
+        /** A tap within this long means the phone is in a hand right now. */
+        val TOUCH_RECENT: Duration = Duration.ofSeconds(90)
+
+        /** Touches in the window that make it certain: a glance is one, being awake is many. */
+        const val TOUCHES_ENOUGH: Int = 5
+
+        /** Media has to run this long before its taps mean someone awake. */
+        val AWAKE_MEDIA_MIN: Duration = Duration.ofSeconds(30)
+
+        /** Taps through the media that mean someone awake: one a minute over the minimum. */
+        const val AWAKE_MEDIA_TOUCHES: Int = 1
     }
 }
 

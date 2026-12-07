@@ -43,6 +43,8 @@ class WakeProgressStore(context: Context) {
                 movingTime = Duration.ofSeconds(prefs[MOVING_SECONDS] ?: 0L),
                 musicTime = Duration.ofMillis(prefs[MUSIC_MILLIS] ?: 0L),
                 chargerChanged = prefs[CHARGER_CHANGED] ?: false,
+                touches = prefs[TOUCHES] ?: 0,
+                touchesAvailable = prefs[TOUCHES_AVAILABLE] ?: false,
             ),
             notified = prefs[NOTIFIED] ?: false,
         )
@@ -57,6 +59,8 @@ class WakeProgressStore(context: Context) {
             prefs[MOVING_SECONDS] = progress.signals.movingTime.seconds
             prefs[MUSIC_MILLIS] = progress.signals.musicTime.toMillis()
             prefs[CHARGER_CHANGED] = progress.signals.chargerChanged
+            prefs[TOUCHES] = progress.signals.touches
+            prefs[TOUCHES_AVAILABLE] = progress.signals.touchesAvailable
             prefs[NOTIFIED] = progress.notified
         }
     }
@@ -69,6 +73,8 @@ class WakeProgressStore(context: Context) {
         val MOVING_SECONDS = longPreferencesKey("moving_seconds")
         val MUSIC_MILLIS = longPreferencesKey("music_millis")
         val CHARGER_CHANGED = booleanPreferencesKey("unplugged")
+        val TOUCHES = intPreferencesKey("touches")
+        val TOUCHES_AVAILABLE = booleanPreferencesKey("touches_available")
         val NOTIFIED = booleanPreferencesKey("notified")
     }
 }

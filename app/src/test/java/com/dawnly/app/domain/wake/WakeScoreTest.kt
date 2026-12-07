@@ -39,6 +39,19 @@ class WakeScoreTest {
         idle = idle,
     )
 
+    private fun watching(signals: WakeSignals) =
+        signals.copy(touches = WakeSignals.TOUCHES_ENOUGH, touchesAvailable = true)
+
+    /** Media playing with taps over it: see [WakeSignals.awakeMedia]. */
+    private fun streamed(signals: WakeSignals, running: Duration = minutes(6), taps: Int = 2) =
+        signals.copy(
+            sleepMediaPlaying = true,
+            lastTouchAgo = Duration.ofSeconds(10),
+            playingFor = running,
+            touchesWhilePlaying = taps,
+            breathingTouches = taps,
+        )
+
     private fun minutes(n: Long) = Duration.ofMinutes(n)
     private fun seconds(n: Long) = Duration.ofSeconds(n)
 
@@ -90,17 +103,66 @@ class WakeScoreTest {
         // Asleep over a video: the screen stays on without being touched.
         val video = signals(screen = minutes(30), inUseFor = minutes(30), stretch = minutes(30), sleepMediaPlaying = true)
         assertFalse(WakeScore.of(video, defaults).isAwake)
-        // But music started after waking is a sign of its own, so the pair still counts.
+        // Touched now and then, the screen is someone watching rather than a hand asleep on it.
+        val watchingNow = streamed(video)
+        assertTrue(WakeScore.of(watchingNow, defaults).isAwake)
+        // Taps from a few minutes ago could be a hand that fell asleep on the screen: the score
+        // only sees the touches, so what keeps that out is the reading (handsOff).
+        val asleepAgain = streamed(video).copy(screenOnTime = minutes(2), lastTouchAgo = minutes(5))
+        assertFalse(WakeScore.of(asleepAgain, defaults).isAwake)
+        // Five taps in a burst, then nothing: a hand resting on the glass, not watching.
+        val burst = streamed(video).copy(touches = 5, touchesWhilePlaying = 5, breathingTouches = 0)
+        assertTrue(WakeScore.of(burst, defaults).handsOff)
+        // Music started after waking is a sign of its own, so the pair still counts.
         assertTrue(WakeScore.of(video.copy(musicTime = minutes(1)), defaults).isAwake)
     }
 
     @Test
-    fun `by default one kind of sign alone is not enough`() {
-        assertFalse(WakeScore.of(signals(screen = minutes(30)), defaults).isAwake)
+    fun `one kind of sign alone is not enough, but a long look at the screen is`() {
+        // Long screen time stands on its own: see the test below.
+        assertTrue(WakeScore.of(signals(screen = minutes(30)), defaults).isAwake)
         assertFalse(WakeScore.of(signals(moving = minutes(30)), defaults).isAwake)
         assertFalse(WakeScore.of(signals(steps = 500), allOn).isAwake)
         // Screen time and apps opened are both phone use: one kind.
         assertFalse(WakeScore.of(signals(screen = minutes(5), apps = 9), allOn).isAwake)
+    }
+
+    @Test
+    fun `screen time adds up across sessions once it is long enough`() {
+        // The 5:05 to 5:30 morning: the screen locked between apps, so no single session reached
+        // the 5 minute goal, and lying down there was no second kind of sign to be had.
+        val interrupted = signals(screen = minutes(12), inUseFor = minutes(1))
+        assertEquals(1, WakeScore.of(interrupted, defaults).kindsShown)
+        assertTrue(WakeScore.of(interrupted, defaults).isAwake)
+        // Twice the screen goal is the bar: short of it, another sign is still needed.
+        assertFalse(WakeScore.of(signals(screen = minutes(9), inUseFor = minutes(1)), defaults).isAwake)
+    }
+
+    @Test
+    fun `media being touched on can be the second kind of sign`() {
+        // A minute into a video on a phone that can't count steps: without the taps, media
+        // playing is only a reason to think the user is asleep.
+        val noSteps = signals(screen = minutes(2), sleepMediaPlaying = true).copy(stepsAvailable = false)
+        val withSteps = noSteps.copy(steps = 5, stepsAvailable = true)
+        // Touched through, the screen is someone watching a video rather than sleep, and the taps
+        // are a kind of sign. Without steps there's no third kind anywhere, so two is all it can ask.
+        assertFalse(WakeScore.of(streamed(noSteps), defaults).isAwake)
+        // On a phone with steps, a little walking makes up the second kind, so one kind is still
+        // not enough when two are asked for.
+        assertTrue(WakeScore.of(streamed(withSteps), anyOne).isAwake)
+        assertFalse(WakeScore.of(streamed(withSteps), defaults).isAwake)
+        assertTrue(WakeScore.of(streamed(withSteps), anyOne).isAwake)
+    }
+
+    @Test
+    fun `a video being touched is not sleep media`() {
+        val video = signals(screen = minutes(30), inUseFor = minutes(30), sleepMediaPlaying = true)
+        assertFalse(WakeScore.of(video, defaults).isAwake)
+        // A video with five taps over it is someone awake watching it.
+        val watched = video.copy(touches = WakeSignals.TOUCHES_ENOUGH, touchesAvailable = true)
+        assertTrue(WakeScore.of(watched, defaults).isAwake)
+        // One or two could be a sleeping hand brushing the screen.
+        assertFalse(WakeScore.of(video.copy(touches = 2, touchesAvailable = true), defaults).isAwake)
     }
 
     @Test

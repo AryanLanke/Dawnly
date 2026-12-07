@@ -1,6 +1,7 @@
 package com.dawnly.app.service
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
@@ -89,6 +90,7 @@ internal class WakeWatcher(context: Context, private val alarmAt: Instant) {
         var notified = saved?.notified ?: false
         var lastSaved = saved
         var lastSavedAt = SystemClock.elapsedRealtime()
+        var lastLoggedAt = 0L
         if (saved != null) Log.i(TAG, "Carrying on from $saved")
 
         val settings = app.settings.wakeSignals.stateIn(this)
@@ -127,13 +129,18 @@ internal class WakeWatcher(context: Context, private val alarmAt: Instant) {
                     WakeEvent.StepsStopped -> tracker.onStepCounterStopped()
                     is WakeEvent.StepsAvailable -> tracker.stepsAvailable = event.available
                     is WakeEvent.AppResumed -> tracker.onAppResumed(event.packageName)
-                    is WakeEvent.AppsAvailable -> tracker.appsAvailable = event.available
+                    is WakeEvent.AppsAvailable -> {
+                        tracker.appsAvailable = event.available
+                        // Touches come from the same usage stream, and need Android 9 to be read.
+                        tracker.touchesAvailable = event.available && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    }
+                    is WakeEvent.Touch -> tracker.onTouch(event.at)
                     is WakeEvent.Acceleration -> {
                         // Several a second: just counted here, published on the next tick.
                         tracker.onAcceleration(event.x, event.y, event.z, event.timestampNanos, event.at)
                         return@collect
                     }
-                    WakeEvent.Tick -> tracker.onMusicCheck(audio.isMusicActive, SystemClock.elapsedRealtime())
+                    WakeEvent.Tick -> tracker.onMediaCheck(audio.isMusicActive, SystemClock.elapsedRealtime())
                 }
                 val now = SystemClock.elapsedRealtime()
                 val signals = tracker.signals(now)
@@ -143,8 +150,15 @@ internal class WakeWatcher(context: Context, private val alarmAt: Instant) {
                 val untilAlarm = Duration.between(Instant.now(), alarmAt)
                 val goals = settings.value.scaledBy(learned.goalFactor(LocalDateTime.now()) * Closeness.goalFactor(untilAlarm))
                 val score = WakeScore.of(signals, goals, learned.weights)
-                val awakeNow = !notified && score.isAwake
+                // Past the alarm's time a hand on the phone is enough: the score is for deciding
+                // before the alarm, and waiting for it here would let the alarm ring on.
+                val inAlarm = !Instant.now().isBefore(alarmAt)
+                val awakeNow = !notified && (score.isAwake || (inAlarm && signals.touching))
                 if (awakeNow) notified = true
+                if (now - lastLoggedAt >= LOG_PERIOD_MILLIS) {
+                    lastLoggedAt = now
+                    Log.i(TAG, "signals=$signals value=${score.value} ${score.paths} awake=${score.isAwake}")
+                }
                 val progress = WakeProgress(alarmAt, signals, notified)
                 // Saved before asking, so a restart can never ask twice.
                 if (awakeNow || (progress != lastSaved && now - lastSavedAt >= SAVE_PERIOD_MILLIS)) {
@@ -153,9 +167,14 @@ internal class WakeWatcher(context: Context, private val alarmAt: Instant) {
                     lastSavedAt = now
                 }
                 if (awakeNow) {
-                    // Nothing is recorded while the user has learning off.
-                    if (app.settings.learn.first()) app.learning.asked(Instant.now(), score.shares)
-                    onAwake(signals)
+                    if (Instant.now().isBefore(alarmAt)) {
+                        // Nothing is recorded while the user has learning off.
+                        if (app.settings.learn.first()) app.learning.asked(Instant.now(), score.shares)
+                        onAwake(signals)
+                    } else {
+                        // The alarm is due or ringing: no prompt and no warning, just turn it off.
+                        onAwakeDuringAlarm(signals)
+                    }
                 }
             }
         } finally {
@@ -163,6 +182,16 @@ internal class WakeWatcher(context: Context, private val alarmAt: Instant) {
                 store.save(WakeProgress(alarmAt, tracker.signals(SystemClock.elapsedRealtime()), notified))
             }
         }
+    }
+
+    /**
+     * The alarm's time has come and the phone is still being used: the user is up, so the alarm
+     * must not ring on. This is the few minutes after the alarm, and it is what makes a missed
+     * window cost nothing instead of waking a whole room.
+     */
+    private fun onAwakeDuringAlarm(signals: WakeSignals) {
+        Log.i(TAG, "Awake as the $alarmAt alarm was due: $signals")
+        AwakeNotifier.onUserAwakeDuringAlarm(app, alarmAt)
     }
 
     private fun onAwake(signals: WakeSignals) {
@@ -236,9 +265,14 @@ internal class WakeWatcher(context: Context, private val alarmAt: Instant) {
     }
 
     /**
-     * Apps coming to the front, read from Usage access every few seconds. Without the permission it
-     * says so, and checks again in case the user allows it mid-window.
+     * Apps coming to the front and touches on the screen, read from Usage access every few seconds.
+     * Without the permission it says so, and checks again in case the user allows it mid-window.
+     *
+     * Touches are [UsageEvents.Event.USER_INTERACTION], which only exists on Android 9 and later;
+     * the call is inlined as a constant, so older phones simply never see one.
      */
+    @SuppressLint("NewApi")
+    @Suppress("DEPRECATION") // ACTIVITY_RESUMED (Android 10+) has the same value.
     private fun appsOpened(): Flow<WakeEvent> = flow {
         var lastSeen = System.currentTimeMillis()
         while (true) {
@@ -252,10 +286,12 @@ internal class WakeWatcher(context: Context, private val alarmAt: Instant) {
             val events = usage.queryEvents(maxOf(lastSeen + 1, now - APPS_LOOKBACK_MILLIS), now)
             val event = UsageEvents.Event()
             while (events.getNextEvent(event)) {
-                @Suppress("DEPRECATION") // ACTIVITY_RESUMED (Android 10+) has the same value.
-                if (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND && event.timeStamp > lastSeen) {
-                    lastSeen = event.timeStamp
-                    emit(WakeEvent.AppResumed(event.packageName))
+                if (event.timeStamp <= lastSeen) continue
+                lastSeen = event.timeStamp
+                when (event.eventType) {
+                    UsageEvents.Event.MOVE_TO_FOREGROUND -> emit(WakeEvent.AppResumed(event.packageName))
+                    // A tap, a swipe, typing: the one sign a sleeping hand can't fake.
+                    UsageEvents.Event.USER_INTERACTION -> emit(WakeEvent.Touch(lastSeen))
                 }
             }
         }
@@ -271,6 +307,9 @@ internal class WakeWatcher(context: Context, private val alarmAt: Instant) {
     companion object {
         private const val TAG = "WakeWatcher"
         private const val TICK_PERIOD_MILLIS = 5_000L
+
+    /** A heartbeat in logcat, so a missed morning can be explained from the phone alone. */
+    private const val LOG_PERIOD_MILLIS = 30_000L
 
         /** How often to notice that activity recognition was allowed mid-window. */
         private const val PERMISSION_CHECK_PERIOD_MILLIS = 15_000L

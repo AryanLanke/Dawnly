@@ -12,6 +12,7 @@ import com.dawnly.app.data.settings.SettingsRepository
 import com.dawnly.app.data.watch.ArmedAlarmStore
 import com.dawnly.app.domain.watch.WatchPlanner
 import com.dawnly.app.domain.watch.WatchState
+import com.dawnly.app.domain.watch.WatchWindow
 import com.dawnly.app.notify.AwakeNotifier
 import java.time.Duration
 import java.time.Instant
@@ -81,8 +82,10 @@ class WatchScheduler(
                 stopWatching()
             }
             is WatchState.Watching -> {
-                // Check again when the alarm is due, so the service stops on time.
-                scheduleCheck(state.alarmAt)
+                // Check again when the alarm is due, and once more when the rescue watch is over,
+                // so the service stops on time.
+                val now = Instant.now()
+                scheduleCheck(if (now.isBefore(state.alarmAt)) state.alarmAt else state.alarmAt.plus(WatchWindow.RESCUE))
                 startWatching(state, fromCheckAlarm)
             }
         }

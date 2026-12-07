@@ -18,9 +18,20 @@ class WatchPlannerTest {
     }
 
     @Test
-    fun `alarm that has passed is idle`() {
-        assertEquals(WatchState.Idle, decide("2026-11-02T05:30:00Z"))
-        assertEquals(WatchState.Idle, decide("2026-11-02T05:31:00Z"))
+    fun `the rescue watch keeps going just past the alarm`() {
+        val startsAt = Instant.parse("2026-11-02T04:30:00Z")
+        // At the alarm's time it may be ringing: still watching, never idle mid-ring.
+        assertEquals(WatchState.Watching(alarm, startsAt), decide("2026-11-02T05:30:00Z"))
+        assertEquals(WatchState.Watching(alarm, startsAt), decide("2026-11-02T05:34:00Z"))
+        // Then it stops, rather than running on through the morning.
+        assertEquals(WatchState.Idle, decide("2026-11-02T05:36:00Z"))
+    }
+
+    @Test
+    fun `a snoozed alarm is not rescued as if the first one were ringing`() {
+        // The 5:30 alarm was snoozed to 5:40: the 5:30 one is gone, so no rescue watch for it.
+        val snoozed = alarm + Duration.ofMinutes(10)
+        assertEquals(WatchState.Skipped(snoozed), decide("2026-11-02T05:31:00Z", alarmAt = snoozed, armedFor = alarm))
     }
 
     @Test

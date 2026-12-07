@@ -64,6 +64,44 @@ class WakeTrackerTest {
     }
 
     @Test
+    fun `a video left playing over a sleeping face is sleep media`() {
+        // Started during the window, so it isn't sleep music by the old rule, but the screen is
+        // never touched after it starts.
+        val tracker = WakeTracker()
+        tracker.onUnlocked(now = 0)
+        tracker.onMediaCheck(playing = false, now = 5 * second)
+        tracker.onTouch(now = 8 * second)
+        tracker.onMediaCheck(playing = true, now = 10 * second)
+        assertFalse(tracker.signals(now = minute).sleepMediaPlaying)
+        // No tap for a minute and a half: it's a screen nobody is using.
+        assertTrue(tracker.signals(now = 4 * minute).sleepMediaPlaying)
+        // Touched again, and it's someone watching.
+        tracker.onTouch(now = 5 * minute)
+        assertFalse(tracker.signals(now = 5 * minute).sleepMediaPlaying)
+    }
+
+    @Test
+    fun `touches are counted and keep the activity going`() {
+        val tracker = WakeTracker()
+        tracker.onTouch(now = 0)
+        tracker.onTouch(now = 10 * second)
+        val signals = tracker.signals(now = 30 * second)
+        assertEquals(2, signals.touches)
+        assertEquals(Duration.ofSeconds(20), signals.lastTouchAgo)
+        assertTrue(signals.touching)
+        // A minute and a half after the last tap, the hand is no longer on the phone.
+        assertFalse(tracker.signals(now = 2 * minute).touching)
+    }
+
+    @Test
+    fun `touches counted before a restart carry on`() {
+        val tracker = WakeTracker(resumeFrom = WakeSignals(touches = 3, touchesAvailable = true))
+        tracker.onTouch(now = 0)
+        assertEquals(4, tracker.signals(now = 0).touches)
+        assertTrue(tracker.signals(now = 0).touchesAvailable)
+    }
+
+    @Test
     fun `the session in use is known and ends when the screen goes off`() {
         val tracker = WakeTracker()
         tracker.onUnlocked(now = 0)
@@ -86,15 +124,16 @@ class WakeTrackerTest {
     @Test
     fun `sleep media playing is known from the music check`() {
         val tracker = WakeTracker()
-        tracker.onMusicCheck(playing = true, now = 0)
+        tracker.onMediaCheck(playing = true, now = 0)
         assertTrue(tracker.signals(now = 0).sleepMediaPlaying)
 
-        tracker.onMusicCheck(playing = false, now = 5 * second)
+        tracker.onMediaCheck(playing = false, now = 5 * second)
         assertFalse(tracker.signals(now = 5 * second).sleepMediaPlaying)
 
-        // A video started once the sleep media has ended is the user's own morning.
-        tracker.onMusicCheck(playing = false, now = 40 * second)
-        tracker.onMusicCheck(playing = true, now = 45 * second)
+        // Started once the sleep media has ended, and being touched: the user's own morning.
+        tracker.onMediaCheck(playing = false, now = 40 * second)
+        tracker.onTouch(now = 43 * second)
+        tracker.onMediaCheck(playing = true, now = 45 * second)
         assertFalse(tracker.signals(now = 45 * second).sleepMediaPlaying)
     }
 
@@ -168,19 +207,24 @@ class WakeTrackerTest {
     @Test
     fun `music time adds up between checks, not across long gaps`() {
         val tracker = WakeTracker()
-        tracker.onMusicCheck(playing = false, now = 0)
-        tracker.onMusicCheck(playing = true, now = 5 * second)
-        tracker.onMusicCheck(playing = true, now = 10 * second)
-        tracker.onMusicCheck(playing = true, now = 15 * second)
+        tracker.onMediaCheck(playing = false, now = 0)
+        tracker.onTouch(now = 4 * second) // started by hand, not fallen asleep to
+        tracker.onMediaCheck(playing = true, now = 5 * second)
+        tracker.onTouch(now = 12 * second)
+        tracker.onMediaCheck(playing = true, now = 10 * second)
+        tracker.onTouch(now = 13 * second)
+        tracker.onMediaCheck(playing = true, now = 20 * second) // 11s
+        tracker.onTouch(now = 21 * second)
+        tracker.onMediaCheck(playing = true, now = 30 * second) // 10s
         // The process slept for 10 minutes: only a short stretch counts.
-        tracker.onMusicCheck(playing = true, now = 15 * second + 10 * minute)
+        tracker.onMediaCheck(playing = true, now = 15 * second + 10 * minute)
         assertEquals(Duration.ofSeconds(25), tracker.signals(now = 0).musicTime)
     }
 
     @Test
     fun `music already playing when watching starts is sleep music and doesn't count`() {
         val tracker = WakeTracker()
-        for (i in 0..12) tracker.onMusicCheck(playing = true, now = i * 5 * second)
+        for (i in 0..12) tracker.onMediaCheck(playing = true, now = i * 5 * second)
         val signals = tracker.signals(now = minute)
         assertEquals(Duration.ZERO, signals.musicTime)
         assertEquals(null, signals.idle)
@@ -190,21 +234,22 @@ class WakeTrackerTest {
     fun `a short pause in sleep music is still sleep music`() {
         // The next track loading.
         val tracker = WakeTracker()
-        tracker.onMusicCheck(playing = true, now = 0)
-        tracker.onMusicCheck(playing = false, now = 5 * second)
-        tracker.onMusicCheck(playing = true, now = 15 * second)
-        tracker.onMusicCheck(playing = true, now = 20 * second)
+        tracker.onMediaCheck(playing = true, now = 0)
+        tracker.onMediaCheck(playing = false, now = 5 * second)
+        tracker.onMediaCheck(playing = true, now = 15 * second)
+        tracker.onMediaCheck(playing = true, now = 20 * second)
         assertEquals(Duration.ZERO, tracker.signals(now = 20 * second).musicTime)
     }
 
     @Test
     fun `music started after sleep music ended counts and is activity`() {
         val tracker = WakeTracker()
-        tracker.onMusicCheck(playing = true, now = 0)
-        tracker.onMusicCheck(playing = false, now = 5 * second)
-        tracker.onMusicCheck(playing = false, now = 40 * second)
-        tracker.onMusicCheck(playing = true, now = 45 * second)
-        tracker.onMusicCheck(playing = true, now = 50 * second)
+        tracker.onMediaCheck(playing = true, now = 0)
+        tracker.onMediaCheck(playing = false, now = 5 * second)
+        tracker.onMediaCheck(playing = false, now = 40 * second)
+        tracker.onTouch(now = 43 * second) // picked up and started by hand
+        tracker.onMediaCheck(playing = true, now = 45 * second)
+        tracker.onMediaCheck(playing = true, now = 50 * second)
         val signals = tracker.signals(now = 50 * second)
         assertEquals(Duration.ofSeconds(5), signals.musicTime)
         assertEquals(Duration.ofSeconds(5), signals.idle)
@@ -213,8 +258,9 @@ class WakeTrackerTest {
     @Test
     fun `music that already counted keeps counting after a restart`() {
         val tracker = WakeTracker(resumeFrom = WakeSignals(musicTime = Duration.ofSeconds(90)))
-        tracker.onMusicCheck(playing = true, now = 0)
-        tracker.onMusicCheck(playing = true, now = 5 * second)
+        tracker.onMediaCheck(playing = true, now = 0)
+        tracker.onTouch(now = 1 * second) // still being used, so it's not sleep media
+        tracker.onMediaCheck(playing = true, now = 5 * second)
         assertEquals(Duration.ofSeconds(95), tracker.signals(now = 5 * second).musicTime)
     }
 
